@@ -246,9 +246,142 @@ const SCAN_RULES = 7;
 // every write carries everything already known.
 let liveState = null;
 
+const noFollowFlag = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+const samePath = (left, right) => process.platform === 'win32'
+  ? path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase()
+  : path.resolve(left) === path.resolve(right);
+const sameObject = (left, right) => Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
+const ownedByCurrentUser = stat => typeof process.getuid !== 'function' || stat.uid === BigInt(process.getuid());
+
+function unsafeStatePath() {
+  return Object.assign(new Error('Unsafe state path'), { code: 'ERR_UNSAFE_STATE_PATH' });
+}
+
+function rejectLinkedAncestors(target) {
+  let item = path.resolve(target);
+  while (true) {
+    try {
+      if (fs.lstatSync(item, { bigint: true }).isSymbolicLink()) throw unsafeStatePath();
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const parent = path.dirname(item);
+    if (parent === item) return;
+    item = parent;
+  }
+}
+
+function stateDirectoryIdentity(create, expected) {
+  const dir = path.resolve(path.dirname(stateFile()));
+  rejectLinkedAncestors(dir);
+  if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  rejectLinkedAncestors(dir);
+  const stat = fs.lstatSync(dir, { bigint: true });
+  const real = fs.realpathSync.native(dir);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath(real, dir) || !ownedByCurrentUser(stat)) {
+    throw unsafeStatePath();
+  }
+  const identity = { dir, real, dev: stat.dev, ino: stat.ino };
+  if (expected && (!sameObject(identity, expected) || !samePath(real, expected.real))) throw unsafeStatePath();
+  return identity;
+}
+
+function stateTargetStat(file, expected) {
+  const compare = arguments.length > 1;
+  let stat;
+  try { stat = fs.lstatSync(file, { bigint: true }); }
+  catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (compare && expected) throw unsafeStatePath();
+    return null;
+  }
+  const real = fs.realpathSync.native(file);
+  if (!stat.isFile() || stat.isSymbolicLink() || !samePath(real, file) || !ownedByCurrentUser(stat)) {
+    throw unsafeStatePath();
+  }
+  if (compare && (!expected || !sameObject(stat, expected))) throw unsafeStatePath();
+  return stat;
+}
+
+function readStateFile() {
+  const file = stateFile();
+  const directory = stateDirectoryIdentity(false);
+  const target = stateTargetStat(file);
+  if (!target) throw Object.assign(new Error('State file does not exist'), { code: 'ENOENT' });
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | noFollowFlag);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !ownedByCurrentUser(opened) || !sameObject(opened, target)) throw unsafeStatePath();
+    stateDirectoryIdentity(false, directory);
+    stateTargetStat(file, target);
+    return fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+}
+
+function removeOwnTemp(file, identity) {
+  if (!identity) return;
+  try {
+    const current = fs.lstatSync(file, { bigint: true });
+    if (current.isFile() && !current.isSymbolicLink() && sameObject(current, identity)) fs.unlinkSync(file);
+  } catch { /* already moved, removed or replaced: do not touch another object */ }
+}
+
+function writeStateFile(text) {
+  const file = stateFile();
+  const directory = stateDirectoryIdentity(true);
+  const previous = stateTargetStat(file);
+  const temporary = path.join(directory.dir, `.library-${process.pid}-${crypto.randomBytes(16).toString('hex')}.tmp`);
+  let fd = null;
+  let temporaryIdentity = null;
+  let moved = false;
+  try {
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollowFlag;
+    fd = fs.openSync(temporary, flags, 0o600);
+    temporaryIdentity = fs.fstatSync(fd, { bigint: true });
+    if (!temporaryIdentity.isFile() || !ownedByCurrentUser(temporaryIdentity)) throw unsafeStatePath();
+    fs.writeFileSync(fd, text, 'utf8');
+    fs.fsyncSync(fd);
+
+    const namedTemp = fs.lstatSync(temporary, { bigint: true });
+    if (!namedTemp.isFile() || namedTemp.isSymbolicLink() || !sameObject(namedTemp, temporaryIdentity)) {
+      throw unsafeStatePath();
+    }
+    stateDirectoryIdentity(false, directory);
+    stateTargetStat(file, previous);
+    // The destination is never opened for writing. Renaming the verified,
+    // same-directory file replaces its directory entry instead of following it.
+    fs.renameSync(temporary, file);
+    moved = true;
+
+    const installed = stateTargetStat(file);
+    stateDirectoryIdentity(false, directory);
+    if (!sameObject(installed, temporaryIdentity)) throw unsafeStatePath();
+    return true;
+  } catch { return false; }
+  finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    if (!moved) removeOwnTemp(temporary, temporaryIdentity);
+  }
+}
+
+function removeStateFile() {
+  try {
+    const file = stateFile();
+    const directory = stateDirectoryIdentity(false);
+    const target = stateTargetStat(file);
+    if (!target) return true;
+    stateDirectoryIdentity(false, directory);
+    stateTargetStat(file, target);
+    fs.unlinkSync(file);
+    return true;
+  } catch (error) { return error.code === 'ENOENT'; }
+}
+
 function readState() {
   try {
-    const value = JSON.parse(fs.readFileSync(stateFile(), 'utf8').replace(/^\uFEFF/, ''));
+    const value = JSON.parse(readStateFile().replace(/^\uFEFF/, ''));
     if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   } catch { /* absent or unreadable: start from the defaults below */ }
   // Nothing seeded: the drive sweep finds game libraries on its own, and a
@@ -266,9 +399,7 @@ function saveState(state) {
   // that does not go through loadState() cannot resurrect the old race.
   if (state && state !== liveState) liveState = state;
   try {
-    fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
-    fs.writeFileSync(stateFile(), JSON.stringify(liveState, null, 2), 'utf8');
-    return true;
+    return writeStateFile(JSON.stringify(liveState, null, 2));
   } catch { return false; }
 }
 
@@ -1230,7 +1361,7 @@ ipcMain.handle('unhide', (_event, dir) => {
 });
 
 ipcMain.handle('reset', () => {
-  try { fs.unlinkSync(stateFile()); } catch {}
+  removeStateFile();
   return true;
 });
 
